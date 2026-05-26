@@ -1,0 +1,546 @@
+import React, { useState, useEffect, useRef } from "react";
+import { GoogleGenAI } from "@google/genai";
+
+// CodeSandbox securely reads this from your Sandbox 'Environment Variables' settings tab
+const GEMINI_API_KEY =
+  process.env.REACT_APP_GEMINI_API_KEY ||
+  "";
+
+const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+
+export default function App() {
+  // Initialize historical chat sessions from LocalStorage
+  const [history, setHistory] = useState(() => {
+    const saved = localStorage.getItem("chat_sessions");
+    return saved ? JSON.parse(saved) : [];
+  });
+
+  // Initialize active chat thread from LocalStorage
+  const [messages, setMessages] = useState(() => {
+    const savedMessages = localStorage.getItem("current_chat");
+    return savedMessages
+      ? JSON.parse(savedMessages)
+      : [
+          {
+            role: "ai",
+            text: "Hello 👋 I am your Gemini-powered Assistant.\n\n💡 **New Feature Enabled:** You can now generate high-quality images! Just start your message with words like **'imagine'**, **'draw'**, or **'create an image of'** (e.g., *'imagine a retro arcade room neon style'*).",
+          },
+        ];
+  });
+
+  const [input, setInput] = useState("");
+  const [selectedImage, setSelectedImage] = useState(null); // Holds user-uploaded { base64, mimeType, previewUrl }
+  const [loading, setLoading] = useState(false);
+
+  const chatBottomRef = useRef(null);
+  const fileInputRef = useRef(null);
+
+  // Sync state changes to LocalStorage automatically
+  useEffect(() => {
+    localStorage.setItem("current_chat", JSON.stringify(messages));
+  }, [messages]);
+
+  useEffect(() => {
+    localStorage.setItem("chat_sessions", JSON.stringify(history));
+  }, [history]);
+
+  // Keep chat viewport anchored to the latest response smoothly
+  useEffect(() => {
+    chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, loading]);
+
+  // Read local file upload and encode it into a Base64 string for multimodal scanning
+  const handleImageChange = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      setSelectedImage({
+        base64: reader.result.split(",")[1],
+        mimeType: file.type,
+        previewUrl: reader.result,
+      });
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Dual-route message transmission engine (Text Chat vs. Image Generation via AI Studio)
+  const sendMessageToAI = async (textToSend, attachedImg = null) => {
+    const userMessage = {
+      role: "user",
+      text: textToSend,
+      imagePreview: attachedImg ? attachedImg.previewUrl : null,
+    };
+
+    setMessages((prev) => [...prev, userMessage]);
+    setLoading(true);
+    setSelectedImage(null); // Clear image staging lane in user interface
+
+    const cleanPrompt = textToSend.trim().toLowerCase();
+
+    const isImageGenerationRequest =
+      cleanPrompt.startsWith("imagine") ||
+      cleanPrompt.startsWith("draw") ||
+      cleanPrompt.startsWith("create an image of") ||
+      cleanPrompt.startsWith("generate an image of");
+
+    try {
+      if (isImageGenerationRequest) {
+        // --- ROUTE 1: AI STUDIO SECURE IMAGE GENERATION PIPELINE ---
+        const response = await ai.models.generateContent({
+          model: "gemini-2.5-flash-image",
+          contents: textToSend,
+          config: {
+            responseModalities: ["IMAGE"],
+            imageConfig: {
+              aspectRatio: "1:1",
+            },
+          },
+        });
+
+        let base64Image = null;
+        if (response.candidates?.[0]?.content?.parts) {
+          for (const part of response.candidates[0].content.parts) {
+            if (part.inlineData) {
+              base64Image = part.inlineData.data;
+              break;
+            }
+          }
+        }
+
+        if (base64Image) {
+          const aiReply = {
+            role: "ai",
+            text: `🎨 Generated image for: "${textToSend}"`,
+            generatedImage: `data:image/png;base64,${base64Image}`,
+          };
+          setMessages((prev) => [...prev, aiReply]);
+        } else {
+          throw new Error("No image data returned in the response payload.");
+        }
+      } else {
+        // --- ROUTE 2: STANDARD GEMINI MULTIMODAL CONTEXT CHAT ---
+        const contents = messages
+          .filter((msg) => msg.role === "user" || msg.role === "ai")
+          .map((msg) => ({
+            role: msg.role === "ai" ? "model" : "user",
+            parts: [{ text: msg.text }],
+          }));
+
+        const latestMessageParts = [];
+        if (attachedImg) {
+          latestMessageParts.push({
+            inlineData: {
+              data: attachedImg.base64,
+              mimeType: attachedImg.mimeType,
+            },
+          });
+        }
+
+        latestMessageParts.push({ text: textToSend || "Analyze this image." });
+        contents.push({ role: "user", parts: latestMessageParts });
+
+        const response = await ai.models.generateContent({
+          model: "gemini-2.5-flash",
+          contents: contents,
+        });
+
+        const aiReply = {
+          role: "ai",
+          text:
+            response.text ||
+            "I processed your request but had no response text.",
+        };
+
+        setMessages((prev) => [...prev, aiReply]);
+      }
+    } catch (error) {
+      console.error("API Gateway Communication Error:", error);
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: "ai",
+          text: "❌ Error executing your request. Check your API key limits or prompt safety filters.",
+        },
+      ]);
+    }
+    setLoading(false);
+  };
+
+  const handleSend = () => {
+    if (!input.trim() && !selectedImage) return;
+    sendMessageToAI(input, selectedImage);
+    setInput("");
+  };
+
+  const handleMenuClick = (type) => {
+    if (loading) return;
+    let promptText = "";
+    if (type === "projects")
+      promptText = "Give me some unique full-stack AI project ideas to build.";
+    if (type === "react")
+      promptText = "Can you give me some advanced React help?";
+    if (type === "portfolio")
+      promptText = "What are some highly impressive Portfolio ideas?";
+
+    if (promptText) sendMessageToAI(promptText);
+  };
+
+  const handleNewChat = () => {
+    if (messages.length > 1) {
+      const firstUserMsg =
+        messages.find((m) => m.role === "user")?.text || "Saved Chat Session";
+      const sessionTitle =
+        firstUserMsg.length > 22
+          ? firstUserMsg.substring(0, 22) + "..."
+          : firstUserMsg;
+      setHistory((prev) => [
+        { id: Date.now(), title: sessionTitle, chatData: messages },
+        ...prev,
+      ]);
+    }
+    setMessages([
+      {
+        role: "ai",
+        text: "Hello 👋 I am your Gemini-powered Assistant. You can now send me text or upload images!",
+      },
+    ]);
+    setInput("");
+    setSelectedImage(null);
+  };
+
+  const loadSavedChat = (session) => {
+    setMessages(session.chatData);
+  };
+
+  // --- NEW HISTORY DELETE FUNCTIONS ---
+  const deleteSingleChat = (e, id) => {
+    e.stopPropagation(); // Prevents loading the chat when clicking the delete button
+    setHistory((prev) => prev.filter((session) => session.id !== id));
+  };
+
+  const clearAllHistory = () => {
+    if (window.confirm("Are you sure you want to delete all chat history?")) {
+      setHistory([]);
+    }
+  };
+
+  return (
+    <div style={styles.container}>
+      <div style={styles.sidebar}>
+        <h1>AI Assistant</h1>
+        <button style={styles.newChat} onClick={handleNewChat}>
+          + New Chat
+        </button>
+
+        <div style={styles.menuLabel}>Suggestions</div>
+        <div style={styles.menu} onClick={() => handleMenuClick("projects")}>
+          AI Projects
+        </div>
+        <div style={styles.menu} onClick={() => handleMenuClick("react")}>
+          React Help
+        </div>
+        <div style={styles.menu} onClick={() => handleMenuClick("portfolio")}>
+          Portfolio Ideas
+        </div>
+
+        {history.length > 0 && (
+          <>
+            <div style={styles.historyHeaderRow}>
+              <div style={styles.menuLabel}>Recent Chats</div>
+              <button style={styles.clearAllBtn} onClick={clearAllHistory}>
+                Clear All
+              </button>
+            </div>
+            <div style={styles.historyContainer}>
+              {history.map((session) => (
+                <div
+                  key={session.id}
+                  style={styles.historyItem}
+                  onClick={() => loadSavedChat(session)}
+                >
+                  <span style={styles.historyText}>💬 {session.title}</span>
+                  <button
+                    style={styles.deleteBtn}
+                    onClick={(e) => deleteSingleChat(e, session.id)}
+                    title="Delete Chat"
+                  >
+                    🗑️
+                  </button>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
+
+      <div style={styles.main}>
+        <div style={styles.header}>
+          <h2>Professional AI Chatbot</h2>
+        </div>
+
+        <div style={styles.chatArea}>
+          {messages.map((msg, index) => (
+            <div
+              key={index}
+              style={{
+                display: "flex",
+                justifyContent: msg.role === "user" ? "flex-end" : "flex-start",
+                marginBottom: "15px",
+              }}
+            >
+              <div
+                style={{
+                  ...styles.message,
+                  backgroundColor: msg.role === "user" ? "#2563eb" : "#1e293b",
+                }}
+              >
+                {msg.imagePreview && (
+                  <img
+                    src={msg.imagePreview}
+                    alt="Uploaded local attachment"
+                    style={styles.bubbleImage}
+                  />
+                )}
+
+                {msg.generatedImage && (
+                  <img
+                    src={msg.generatedImage}
+                    alt="AI Generated graphic"
+                    style={styles.bubbleImage}
+                  />
+                )}
+
+                <div>{msg.text}</div>
+              </div>
+            </div>
+          ))}
+          {loading && <div style={styles.loading}>AI is typing...</div>}
+          <div ref={chatBottomRef} />
+        </div>
+
+        {selectedImage && (
+          <div style={styles.previewContainer}>
+            <img
+              src={selectedImage.previewUrl}
+              alt="Upload preview"
+              style={styles.inlinePreview}
+            />
+            <button
+              style={styles.removeImgBtn}
+              onClick={() => setSelectedImage(null)}
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        <div style={styles.inputArea}>
+          <input
+            type="file"
+            accept="image/*"
+            ref={fileInputRef}
+            onChange={handleImageChange}
+            style={{ display: "none" }}
+          />
+          <button
+            style={styles.attachBtn}
+            onClick={() => fileInputRef.current.click()}
+          >
+            📎
+          </button>
+
+          <input
+            type="text"
+            placeholder={
+              selectedImage
+                ? "Describe this image..."
+                : "Type text, or try 'imagine a cute cartoon panda'..."
+            }
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && handleSend()}
+            style={styles.input}
+          />
+          <button onClick={handleSend} style={styles.send}>
+            Send
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const styles = {
+  container: {
+    display: "flex",
+    height: "100vh",
+    background: "#020617",
+    color: "white",
+    fontFamily: "Arial",
+  },
+  sidebar: {
+    width: "250px",
+    background: "#0f172a",
+    padding: "20px",
+    display: "flex",
+    flexDirection: "column",
+  },
+  newChat: {
+    width: "100%",
+    padding: "12px",
+    borderRadius: "10px",
+    border: "none",
+    fontWeight: "bold",
+    marginBottom: "20px",
+    cursor: "pointer",
+  },
+  menuLabel: {
+    fontSize: "12px",
+    color: "#64748b",
+    textTransform: "uppercase",
+    fontWeight: "bold",
+    letterSpacing: "1px",
+  },
+  menu: {
+    background: "#1e293b",
+    padding: "12px",
+    borderRadius: "10px",
+    marginBottom: "10px",
+    cursor: "pointer",
+    userSelect: "none",
+  },
+  historyHeaderRow: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    margin: "15px 0 8px 5px",
+  },
+  clearAllBtn: {
+    background: "none",
+    border: "none",
+    color: "#ef4444",
+    fontSize: "11px",
+    cursor: "pointer",
+    fontWeight: "bold",
+    padding: 0,
+  },
+  historyContainer: { overflowY: "auto", flex: 1 },
+  historyItem: {
+    background: "#0f172a",
+    border: "1px solid #334155",
+    padding: "10px",
+    borderRadius: "8px",
+    marginBottom: "8px",
+    cursor: "pointer",
+    fontSize: "14px",
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  historyText: {
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    marginRight: "5px",
+    flex: 1,
+  },
+  deleteBtn: {
+    background: "none",
+    border: "none",
+    cursor: "pointer",
+    fontSize: "12px",
+    padding: "2px",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  main: {
+    flex: 1,
+    display: "flex",
+    flexDirection: "column",
+    position: "relative",
+  },
+  header: { padding: "20px", borderBottom: "1px solid #334155" },
+  chatArea: { flex: 1, padding: "20px", overflowY: "auto" },
+  message: {
+    padding: "15px",
+    borderRadius: "12px",
+    maxWidth: "70%",
+    whiteSpace: "pre-wrap",
+  },
+  bubbleImage: {
+    maxWidth: "100%",
+    maxHeight: "300px",
+    borderRadius: "8px",
+    marginBottom: "10px",
+    display: "block",
+    objectFit: "contain",
+  },
+  previewContainer: {
+    position: "absolute",
+    bottom: "85px",
+    left: "20px",
+    background: "#1e293b",
+    padding: "8px",
+    borderRadius: "10px",
+    display: "flex",
+    alignItems: "center",
+    border: "1px solid #334155",
+  },
+  inlinePreview: {
+    width: "50px",
+    height: "50px",
+    objectFit: "cover",
+    borderRadius: "6px",
+  },
+  removeImgBtn: {
+    background: "none",
+    border: "none",
+    color: "#ef4444",
+    marginLeft: "8px",
+    cursor: "pointer",
+    fontWeight: "bold",
+  },
+  loading: {
+    background: "#1e293b",
+    padding: "10px",
+    borderRadius: "10px",
+    width: "140px",
+  },
+  inputArea: {
+    display: "flex",
+    padding: "20px",
+    borderTop: "1px solid #334155",
+    alignItems: "center",
+  },
+  attachBtn: {
+    background: "#1e293b",
+    border: "1px solid #334155",
+    color: "white",
+    padding: "14px",
+    borderRadius: "10px",
+    marginRight: "10px",
+    cursor: "pointer",
+    fontSize: "16px",
+  },
+  input: {
+    flex: 1,
+    padding: "15px",
+    borderRadius: "10px",
+    border: "1px solid #334155",
+    background: "#1e293b",
+    color: "white",
+  },
+  send: {
+    marginLeft: "10px",
+    padding: "15px 25px",
+    borderRadius: "10px",
+    border: "none",
+    fontWeight: "bold",
+    cursor: "pointer",
+    background: "#2563eb",
+    color: "white",
+  },
+};
